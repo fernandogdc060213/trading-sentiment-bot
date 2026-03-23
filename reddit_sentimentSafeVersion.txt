@@ -1,0 +1,167 @@
+import requests
+import time
+import math
+from datetime import datetime, timezone
+
+SUBREDDITS = {
+    "crypto": [
+        ("CryptoCurrency", 1.0),
+        ("CryptoMarkets", 0.9),
+        ("Bitcoin", 0.9),
+        ("ethereum", 0.85),
+    ],
+    "politics": [
+        ("politics", 0.8),
+        ("PoliticalDiscussion", 0.85),
+        ("moderatepolitics", 0.9),
+        ("Conservative", 0.7),
+    ],
+    "economics": [
+        ("Economics", 1.0),
+        ("AskEconomics", 0.95),
+        ("badeconomics", 0.9),
+        ("investing", 0.85),
+    ],
+    "geopolitics": [
+        ("geopolitics", 1.0),
+        ("worldnews", 0.85),
+        ("IRStudies", 0.95),
+        ("LessCredibleDefence", 0.75),
+    ]
+}
+
+TIER2_TRIGGERS = {
+    "war": ["geopolitics", "worldnews", "LessCredibleDefence"],
+    "strikes": ["geopolitics", "worldnews"],
+    "taiwan": ["geopolitics", "worldnews"],
+    "nato": ["geopolitics", "IRStudies"],
+    "fed": ["Economics", "AskEconomics", "investing"],
+    "cpi": ["Economics", "AskEconomics"],
+    "recession": ["Economics", "investing", "badeconomics"],
+    "etf": ["CryptoCurrency", "CryptoMarkets"],
+    "regulation": ["CryptoCurrency", "politics"],
+    "election": ["politics", "PoliticalDiscussion"],
+    "impeachment": ["politics", "PoliticalDiscussion"],
+}
+
+HEADERS = {"User-Agent": "FerBot/1.0 (trading sentiment analyzer)"}
+
+def freshness_decay(created_utc):
+    now = datetime.now(timezone.utc).timestamp()
+    hours_old = (now - created_utc) / 3600
+    return max(0.1, 1.0 - (hours_old / 48))
+
+def engagement_ratio(post):
+    upvotes = post.get("ups", 0)
+    comments = post.get("num_comments", 0)
+    if upvotes == 0:
+        return 0
+    return min(1.0, comments / max(upvotes, 1) * 10)
+
+def narrative_match(title, keywords):
+    title_lower = title.lower()
+    matches = sum(1 for k in keywords if k in title_lower)
+    return min(1.0, matches / 3) if matches > 0 else 0
+
+def get_subreddit_posts(subreddit, limit=25):
+    url = "https://www.reddit.com/r/" + subreddit + "/hot.json?limit=" + str(limit)
+    try:
+        response = requests.get(url, headers=HEADERS, timeout=10)
+        if response.status_code == 200:
+            data = response.json()
+            posts = data["data"]["children"]
+            return [p["data"] for p in posts]
+        return []
+    except:
+        return []
+
+def get_tier2_subs(keywords):
+    extra_subs = []
+    for keyword, subs in TIER2_TRIGGERS.items():
+        if any(keyword in k.lower() for k in keywords):
+            extra_subs.extend(subs)
+    return list(set(extra_subs))
+
+def score_post(post, sub_weight, keywords):
+    upvotes = post.get("ups", 0)
+    created = post.get("created_utc", 0)
+    title = post.get("title", "")
+
+    volume_score = math.log(upvotes + 1)
+    decay = freshness_decay(created)
+    engagement = engagement_ratio(post)
+    narrative = narrative_match(title, keywords)
+
+    final_score = sub_weight * volume_score * decay * (0.5 + engagement) * (1 + narrative)
+    return round(final_score, 3)
+
+def get_reddit_signals(category, market_keywords, max_posts=30):
+    subs = SUBREDDITS.get(category, [])
+    tier2 = get_tier2_subs(market_keywords)
+
+    all_scored_posts = []
+
+    for subreddit, weight in subs:
+        posts = get_subreddit_posts(subreddit, limit=25)
+        for post in posts:
+            title = post.get("title", "")
+            if not title:
+                continue
+            score = score_post(post, weight, market_keywords)
+            if score > 0.5:
+                all_scored_posts.append({
+                    "title": title,
+                    "score": score,
+                    "subreddit": subreddit,
+                    "upvotes": post.get("ups", 0),
+                    "comments": post.get("num_comments", 0),
+                    "url": post.get("url", "")
+                })
+        time.sleep(0.5)
+
+    for subreddit in tier2:
+        posts = get_subreddit_posts(subreddit, limit=10)
+        for post in posts:
+            title = post.get("title", "")
+            if not title:
+                continue
+            score = score_post(post, 0.7, market_keywords)
+            if score > 0.5:
+                all_scored_posts.append({
+                    "title": title,
+                    "score": score,
+                    "subreddit": "T2:" + subreddit,
+                    "upvotes": post.get("ups", 0),
+                    "comments": post.get("num_comments", 0),
+                })
+        time.sleep(0.5)
+
+    all_scored_posts.sort(key=lambda x: x["score"], reverse=True)
+    return all_scored_posts[:max_posts]
+
+def format_reddit_context(posts):
+    if not posts:
+        return "No relevant Reddit posts found."
+    
+    context = "REDDIT SIGNALS (scored by relevance, recency, engagement):\n"
+    for p in posts[:10]:
+        tier = "HIGH" if p["score"] > 3 else "MEDIUM" if p["score"] > 1.5 else "LOW"
+        context += "- [" + tier + " | r/" + p["subreddit"] + " | "
+        context += str(p["upvotes"]) + " upvotes] "
+        context += p["title"] + "\n"
+    return context
+
+if __name__ == "__main__":
+    print("Testing Reddit sentiment module...")
+    print("")
+    
+    test_keywords = ["bitcoin", "btc", "crypto", "price"]
+    posts = get_reddit_signals("crypto", test_keywords)
+    
+    print("Top Reddit posts for crypto:")
+    print("")
+    for p in posts[:5]:
+        print("Score: " + str(p["score"]) + " | r/" + p["subreddit"])
+        print("Title: " + p["title"])
+        print("Upvotes: " + str(p["upvotes"]) + " | Comments: " + str(p["comments"]))
+        print("")

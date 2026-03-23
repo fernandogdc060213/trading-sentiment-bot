@@ -1,0 +1,166 @@
+import yt_dlp
+import whisper
+import anthropic
+import os
+from datetime import datetime
+
+ANTHROPIC_API_KEY = "your API here"
+
+client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
+
+
+
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+WATCHLIST_FILE = os.path.join(BASE_DIR, "watchlist.txt")
+PROCESSED_FILE = os.path.join(BASE_DIR, "processed_videos.txt")
+AUDIO_DIR = os.path.join(BASE_DIR, "audio_temp")
+SIGNALS_FILE = os.path.join(BASE_DIR, "Data_Logs", "video_signals.txt")
+
+if not os.path.exists(AUDIO_DIR):
+    os.makedirs(AUDIO_DIR)
+
+def load_watchlist():
+    if not os.path.exists(WATCHLIST_FILE):
+        return []
+    with open(WATCHLIST_FILE, "r") as f:
+        return [line.strip() for line in f.readlines() if line.strip()]
+
+def load_processed():
+    if not os.path.exists(PROCESSED_FILE):
+        return []
+    with open(PROCESSED_FILE, "r") as f:
+        return [line.strip() for line in f.readlines() if line.strip()]
+
+def mark_processed(url):
+    with open(PROCESSED_FILE, "a") as f:
+        f.write(url + "\n")
+
+def download_audio(url):
+    print("Downloading audio...")
+    output_path = os.path.join(AUDIO_DIR, "%(id)s.%(ext)s")
+    ydl_opts = {
+        "format": "bestaudio/best",
+        "outtmpl": output_path,
+        "postprocessors": [{
+            "key": "FFmpegExtractAudio",
+            "preferredcodec": "mp3",
+            "preferredquality": "96",
+        }],
+        "quiet": True
+    }
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(url, download=True)
+        video_id = info["id"]
+        title = info.get("title", "Unknown")
+        channel = info.get("channel", "Unknown")
+        duration = info.get("duration", 0)
+        audio_file = os.path.join(AUDIO_DIR, video_id + ".mp3")
+        return audio_file, title, channel, duration
+
+def transcribe_audio(audio_file, duration):
+    print("Transcribing... (this takes a few minutes for long videos)")
+    
+    model_size = "tiny" if duration < 1800 else "base"
+    model = whisper.load_model(model_size)
+    
+    result = model.transcribe(audio_file, fp16=False)
+    
+    transcript = result["text"]
+    
+    if len(transcript) > 8000:
+        transcript = transcript[:4000] + "..." + transcript[-4000:]
+    
+    return transcript
+
+def ask_claude_video(title, channel, transcript):
+    prompt = """You are a prediction market and financial analyst. 
+
+Video title: """ + title + """
+Channel: """ + channel + """
+
+Transcript excerpt:
+""" + transcript + """
+
+Analyze this content for market signals. Focus on:
+- Specific price targets or predictions mentioned
+- Bullish or bearish stance on specific assets
+- Geopolitical or macro events that could affect markets
+- Any timeframes mentioned for predictions
+
+Reply in this exact format:
+CHANNEL_STANCE: [BULLISH/BEARISH/NEUTRAL overall]
+KEY_ASSETS: [comma separated assets discussed e.g. BTC, ETH, USD, OIL]
+PRICE_TARGETS: [any specific targets mentioned, or NONE]
+TIMEFRAME: [when they expect this to play out, or UNSPECIFIED]
+TOP_SIGNAL: [the single most actionable market insight in one sentence]
+POLYMARKET_RELEVANT: [YES/NO - could this affect any prediction markets?]
+CONFIDENCE: [HIGH/MEDIUM/LOW based on how specific and confident the analyst was]"""
+
+    message = client.messages.create(
+        model="claude-sonnet-4-20250514",
+        max_tokens=400,
+        messages=[{"role": "user", "content": prompt}]
+    )
+    return message.content[0].text
+
+def save_signal(title, channel, url, analysis):
+    with open("video_signals.txt", "a") as f:
+        f.write("=" * 50 + "\n")
+        f.write("Date: " + datetime.now().strftime("%Y-%m-%d %H:%M:%S") + "\n")
+        f.write("Channel: " + channel + "\n")
+        f.write("Title: " + title + "\n")
+        f.write("URL: " + url + "\n")
+        f.write(analysis + "\n")
+        f.write("\n")
+
+def run():
+    print("=" * 50)
+    print("YouTube Analyst - " + datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    print("=" * 50)
+    print("")
+
+    watchlist = load_watchlist()
+    processed = load_processed()
+
+    new_videos = [url for url in watchlist if url not in processed]
+
+    if not new_videos:
+        print("No new videos to process. Add URLs to watchlist.txt")
+        return
+
+    print("Videos to process: " + str(len(new_videos)))
+    print("")
+
+    for url in new_videos:
+        print("Processing: " + url)
+
+        try:
+            audio_file, title, channel, duration = download_audio(url)
+            print("Title: " + title)
+            print("Channel: " + channel)
+            print("Duration: " + str(round(duration/60)) + " minutes")
+
+            transcript = transcribe_audio(audio_file, duration)
+            print("Transcription complete")
+
+            analysis = ask_claude_video(title, channel, transcript)
+            print("")
+            print("--- ANALYSIS ---")
+            print(analysis)
+            print("")
+
+            save_signal(title, channel, url, analysis)
+            mark_processed(url)
+
+            os.remove(audio_file)
+            print("Signal saved to video_signals.txt")
+
+        except Exception as e:
+            print("Error processing " + url + ": " + str(e))
+
+        print("")
+
+    print("=" * 50)
+    print("Done. Check video_signals.txt for all signals.")
+
+run()

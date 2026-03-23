@@ -1,0 +1,227 @@
+import openpyxl
+import os
+from datetime import datetime
+
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TRADES_FILE = os.path.join(BASE_DIR, "Data_Logs", "shadow_trades.xlsx")
+DASHBOARD_FILE = os.path.join(BASE_DIR, "Data_Logs", "performance_dashboard.xlsx")
+
+def load_trades():
+    if not os.path.exists(TRADES_FILE):
+        print("No trades file found.")
+        return []
+    wb = openpyxl.load_workbook(TRADES_FILE)
+    ws = wb.active
+    trades = []
+    for row in ws.iter_rows(min_row=2, values_only=True):
+        if row[0] is None:
+            continue
+        trades.append({
+            "timestamp": row[0],
+            "market": row[1],
+            "direction": row[2],
+            "entry_price": row[3],
+            "edge": row[4],
+            "bet_size": row[5],
+            "sentiment": row[6],
+            "confidence": row[7],
+            "reasoning": row[8],
+            "status": row[9],
+            "exit_price": row[10],
+            "pnl": row[11],
+            "volume": row[12]
+        })
+    return trades
+
+def calculate_stats(trades):
+    total = len(trades)
+    if total == 0:
+        return {}
+
+    resolved = [t for t in trades if t["status"] in ["WON", "LOST"]]
+    open_trades = [t for t in trades if t["status"] == "OPEN"]
+    won = [t for t in resolved if t["status"] == "WON"]
+    lost = [t for t in resolved if t["status"] == "LOST"]
+
+    total_wagered = sum(t["bet_size"] for t in trades if t["bet_size"])
+    total_pnl = sum(t["pnl"] for t in resolved if t["pnl"])
+    unrealized = sum(t["pnl"] for t in open_trades if t["pnl"])
+
+    win_rate = round(len(won) / len(resolved) * 100, 1) if resolved else 0
+    roi = round(total_pnl / total_wagered * 100, 1) if total_wagered else 0
+    avg_edge = round(sum(abs(t["edge"]) for t in trades if t["edge"]) / total, 3)
+    avg_bet = round(total_wagered / total, 2) if total else 0
+
+    by_direction = {
+        "BET YES": {"total": 0, "won": 0},
+        "BET NO": {"total": 0, "won": 0}
+    }
+    for t in resolved:
+        d = t["direction"]
+        if d in by_direction:
+            by_direction[d]["total"] += 1
+            if t["status"] == "WON":
+                by_direction[d]["won"] += 1
+
+    by_confidence = {}
+    for t in resolved:
+        c = t["confidence"] or "UNKNOWN"
+        if c not in by_confidence:
+            by_confidence[c] = {"total": 0, "won": 0}
+        by_confidence[c]["total"] += 1
+        if t["status"] == "WON":
+            by_confidence[c]["won"] += 1
+
+    return {
+        "total_trades": total,
+        "resolved": len(resolved),
+        "open": len(open_trades),
+        "won": len(won),
+        "lost": len(lost),
+        "win_rate": win_rate,
+        "total_wagered": round(total_wagered, 2),
+        "total_pnl": round(total_pnl, 2),
+        "unrealized_pnl": round(unrealized, 2),
+        "roi": roi,
+        "avg_edge": avg_edge,
+        "avg_bet": avg_bet,
+        "by_direction": by_direction,
+        "by_confidence": by_confidence
+    }
+
+def build_dashboard(trades, stats):
+    wb = openpyxl.Workbook()
+
+    ws = wb.active
+    ws.title = "Summary"
+
+    ws.append(["FERBOT PERFORMANCE DASHBOARD"])
+    ws.append(["Generated:", datetime.now().strftime("%Y-%m-%d %H:%M:%S")])
+    ws.append([])
+    ws.append(["OVERALL STATS"])
+    ws.append(["Total trades", stats["total_trades"]])
+    ws.append(["Resolved", stats["resolved"]])
+    ws.append(["Open", stats["open"]])
+    ws.append(["Won", stats["won"]])
+    ws.append(["Lost", stats["lost"]])
+    ws.append(["Win rate", str(stats["win_rate"]) + "%"])
+    ws.append([])
+    ws.append(["MONEY"])
+    ws.append(["Total wagered", "$" + str(stats["total_wagered"])])
+    ws.append(["Realized P&L", "$" + str(stats["total_pnl"])])
+    ws.append(["Unrealized P&L", "$" + str(stats["unrealized_pnl"])])
+    ws.append(["ROI", str(stats["roi"]) + "%"])
+    ws.append([])
+    ws.append(["EDGE QUALITY"])
+    ws.append(["Avg edge", str(stats["avg_edge"])])
+    ws.append(["Avg bet size", "$" + str(stats["avg_bet"])])
+    ws.append([])
+    ws.append(["BY DIRECTION"])
+    ws.append(["Direction", "Total", "Won", "Win Rate"])
+    for direction, data in stats["by_direction"].items():
+        wr = round(data["won"] / data["total"] * 100, 1) if data["total"] > 0 else 0
+        ws.append([direction, data["total"], data["won"], str(wr) + "%"])
+    ws.append([])
+    ws.append(["BY CONFIDENCE"])
+    ws.append(["Confidence", "Total", "Won", "Win Rate"])
+    for confidence, data in stats["by_confidence"].items():
+        wr = round(data["won"] / data["total"] * 100, 1) if data["total"] > 0 else 0
+        ws.append([confidence, data["total"], data["won"], str(wr) + "%"])
+
+    ws2 = wb.create_sheet("All Trades")
+    ws2.append(["Timestamp", "Market", "Direction", "Entry Price",
+                "Edge", "Bet Size", "Confidence", "Status", "P&L"])
+    for t in trades:
+        ws2.append([
+            t["timestamp"],
+            t["market"],
+            t["direction"],
+            t["entry_price"],
+            t["edge"],
+            t["bet_size"],
+            t["confidence"],
+            t["status"],
+            t["pnl"]
+        ])
+
+    ws3 = wb.create_sheet("Open Trades")
+    ws3.append(["Timestamp", "Market", "Direction", "Entry Price",
+                "Edge", "Bet Size", "Confidence", "Unrealized P&L"])
+    for t in trades:
+        if t["status"] == "OPEN":
+            ws3.append([
+                t["timestamp"],
+                t["market"],
+                t["direction"],
+                t["entry_price"],
+                t["edge"],
+                t["bet_size"],
+                t["confidence"],
+                t["pnl"]
+            ])
+
+    ws4 = wb.create_sheet("Won Trades")
+    ws4.append(["Timestamp", "Market", "Direction", "Entry Price",
+                "Edge", "Bet Size", "P&L"])
+    for t in trades:
+        if t["status"] == "WON":
+            ws4.append([
+                t["timestamp"],
+                t["market"],
+                t["direction"],
+                t["entry_price"],
+                t["edge"],
+                t["bet_size"],
+                t["pnl"]
+            ])
+
+    ws5 = wb.create_sheet("Lost Trades")
+    ws5.append(["Timestamp", "Market", "Direction", "Entry Price",
+                "Edge", "Bet Size", "P&L"])
+    for t in trades:
+        if t["status"] == "LOST":
+            ws5.append([
+                t["timestamp"],
+                t["market"],
+                t["direction"],
+                t["entry_price"],
+                t["edge"],
+                t["bet_size"],
+                t["pnl"]
+            ])
+
+    wb.save(DASHBOARD_FILE)
+
+def run():
+    print("=" * 50)
+    print("FerBot Performance Dashboard")
+    print(datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    print("=" * 50)
+    print("")
+
+    trades = load_trades()
+
+    if not trades:
+        print("No trades found yet. Run shadow_trader first.")
+        return
+
+    stats = calculate_stats(trades)
+
+    print("Total trades: " + str(stats["total_trades"]))
+    print("Win rate: " + str(stats["win_rate"]) + "%")
+    print("Total P&L: $" + str(stats["total_pnl"]))
+    print("ROI: " + str(stats["roi"]) + "%")
+    print("Open trades: " + str(stats["open"]))
+    print("")
+
+    build_dashboard(trades, stats)
+    print("Dashboard saved to: " + DASHBOARD_FILE)
+    print("")
+    print("Sheets:")
+    print("  Summary       - overall stats and breakdowns")
+    print("  All Trades    - every trade logged")
+    print("  Open Trades   - currently open positions")
+    print("  Won Trades    - resolved winners")
+    print("  Lost Trades   - resolved losers")
+
+run()

@@ -1,0 +1,140 @@
+import requests
+import openpyxl
+import anthropic
+from datetime import datetime
+
+ANTHROPIC_API_KEY = "your API here"
+client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
+
+TRADES_FILE = "Data_Logs/shadow_trades.xlsx"
+PERFORMANCE_FILE = "Data_Logs/performance_log.txt"
+
+def get_current_price(question):
+    url = "https://gamma-api.polymarket.com/markets?closed=false&limit=100"
+    response = requests.get(url)
+    data = response.json()
+    
+    for market in data:
+        if market.get("question", "").lower() == question.lower():
+            try:
+                import json
+                outcomes = json.loads(market["outcomes"])
+                prices = json.loads(market["outcomePrices"])
+                yes_index = outcomes.index("Yes") if "Yes" in outcomes else 0
+                return float(prices[yes_index]), market.get("closed", False), market.get("active", True)
+            except:
+                pass
+    return None, None, None
+
+def calculate_pnl(direction, entry_price, current_price, bet_size, is_closed):
+    if "YES" in direction:
+        if is_closed:
+            pnl = bet_size * (1 - entry_price) if current_price >= 0.99 else -bet_size
+        else:
+            price_change = current_price - entry_price
+            pnl = bet_size * price_change
+    else:
+        no_entry = 1 - entry_price
+        if is_closed:
+            pnl = bet_size * (1 - no_entry) if current_price <= 0.01 else -bet_size
+        else:
+            price_change = no_entry - (1 - current_price)
+            pnl = bet_size * price_change
+    return round(pnl, 2)
+
+def resolve_trades():
+    print("=" * 50)
+    print("Trade Resolver - " + datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    print("=" * 50)
+    print("")
+
+    if not __import__("os").path.exists(TRADES_FILE):
+        print("No TRADES_FILE found. Run shadow_trader.py first.")
+        return
+ 
+    wb = openpyxl.load_workbook(TRADES_FILE)
+    ws = wb["Trades"]
+
+    total_trades = 0
+    open_trades = 0
+    won = 0
+    lost = 0
+    total_pnl = 0
+    total_wagered = 0
+
+    headers = [cell.value for cell in ws[1]]
+    
+    for row in ws.iter_rows(min_row=2, values_only=False):
+        if row[0].value is None:
+            continue
+
+        status = row[8].value
+        question = row[1].value
+        direction = row[2].value
+        entry_price = row[3].value
+        bet_size = row[5].value
+
+        if not all([question, direction, entry_price, bet_size]):
+            continue
+
+        total_trades += 1
+        total_wagered += bet_size
+
+        current_price, is_closed, is_active = get_current_price(question)
+
+        if current_price is None:
+            open_trades += 1
+            continue
+
+        pnl = calculate_pnl(direction, entry_price, current_price, bet_size, is_closed)
+        total_pnl += pnl
+
+        if is_closed:
+            result = "WON" if pnl > 0 else "LOST"
+            row[8].value = result
+            row[9].value = current_price
+            row[10].value = pnl
+            if pnl > 0:
+                won += 1
+            else:
+                lost += 1
+            print("RESOLVED: " + question[:50])
+            print("Result: " + result + " | P&L: $" + str(pnl))
+        else:
+            row[8].value = "OPEN"
+            row[9].value = current_price
+            row[10].value = pnl
+            open_trades += 1
+            print("OPEN: " + question[:50])
+            print("Current price: " + str(current_price) + " | Unrealized P&L: $" + str(pnl))
+
+        print("")
+
+    wb.save(TRADES_FILE)
+
+    resolved = won + lost
+    win_rate = round((won / resolved * 100), 1) if resolved > 0 else 0
+
+    print("=" * 50)
+    print("PERFORMANCE SUMMARY")
+    print("=" * 50)
+    print("Total trades logged: " + str(total_trades))
+    print("Resolved: " + str(resolved) + " | Open: " + str(open_trades))
+    print("Won: " + str(won) + " | Lost: " + str(lost))
+    print("Win rate: " + str(win_rate) + "%")
+    print("Total wagered: $" + str(round(total_wagered, 2)))
+    print("Total P&L: $" + str(round(total_pnl, 2)))
+    print("ROI: " + str(round((total_pnl / total_wagered * 100), 1)) + "%" if total_wagered > 0 else "ROI: N/A")
+    print("=" * 50)
+
+    with open(PERFORMANCE_FILE, "a") as f:
+        f.write(datetime.now().strftime("%Y-%m-%d %H:%M:%S") + " | ")
+        f.write("Trades: " + str(total_trades) + " | ")
+        f.write("Win rate: " + str(win_rate) + "% | ")
+        f.write("P&L: $" + str(round(total_pnl, 2)) + " | ")
+        f.write("ROI: " + str(round((total_pnl / total_wagered * 100), 1)) + "%\n" if total_wagered > 0 else "ROI: N/A\n")
+
+    print("")
+    print("Saved to PERFORMANCE_FILE")
+
+resolve_trades()

@@ -1,0 +1,214 @@
+import requests
+import json
+import openpyxl
+import anthropic
+import time
+from datetime import datetime
+
+NEWS_API_KEY = "APIHere"
+ANTHROPIC_API_KEY = "yourAPIHere"
+
+client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
+
+TRADES_FILE = "Data_Logs/shadow_trades.xlsx"
+SIGNALS_FILE = "Data_Logs/video_signals.txt"
+
+
+BANKROLL = 100
+MAX_BET_PCT = 0.05
+MIN_EDGE = 0.2
+
+crypto_keywords = ["bitcoin", "btc", "eth", "ethereum", "crypto", "fed", "rate",
+                   "trump", "congress", "election", "tariff", "russia", "iran",
+                   "israel", "ceasefire", "war", "oil", "gold", "inflation"]
+
+def get_headlines(keyword):
+    url = "https://newsapi.org/v2/everything?q=" + keyword + "&pageSize=5&sortBy=publishedAt&apiKey=" + NEWS_API_KEY
+    response = requests.get(url)
+    articles = response.json().get("articles", [])
+    return [a.get("title", "") for a in articles if a.get("title")][:5]
+
+def ask_claude(question, yes_price, headlines):
+    headlines_text = "\n".join(["- " + h for h in headlines])
+    prompt = """You are a prediction market analyst. Analyze this market.
+
+Market: """ + question + """
+YES price: """ + str(yes_price) + """ (""" + str(round(yes_price*100)) + """% implied probability)
+
+Headlines:
+""" + headlines_text + """
+
+Reply in this exact format only:
+SENTIMENT: [BULLISH/BEARISH/NEUTRAL]
+ESTIMATED_PROBABILITY: [0 to 1]
+EDGE: [ESTIMATED_PROBABILITY minus """ + str(yes_price) + """]
+REASONING: [one sentence]
+RECOMMENDATION: [BET YES / BET NO / SKIP]"""
+
+    message = client.messages.create(
+        model="claude-sonnet-4-20250514",
+        max_tokens=300,
+        messages=[{"role": "user", "content": prompt}]
+    )
+    return message.content[0].text
+
+def parse_response(response):
+    lines = response.strip().split("\n")
+    result = {}
+    for line in lines:
+        if "SENTIMENT:" in line:
+            result["sentiment"] = line.split("SENTIMENT:")[1].strip()
+        elif "ESTIMATED_PROBABILITY:" in line:
+            try:
+                result["probability"] = float(line.split("ESTIMATED_PROBABILITY:")[1].strip())
+            except:
+                result["probability"] = 0
+        elif "EDGE:" in line:
+            try:
+                result["edge"] = float(line.split("EDGE:")[1].strip())
+            except:
+                result["edge"] = 0
+        elif "REASONING:" in line:
+            result["reasoning"] = line.split("REASONING:")[1].strip()
+        elif "RECOMMENDATION:" in line:
+            result["recommendation"] = line.split("RECOMMENDATION:")[1].strip()
+    return result
+
+def kelly_bet(edge, yes_price):
+    if edge <= 0:
+        return 0
+    no_price = 1 - yes_price
+    kelly = edge / no_price
+    fractional_kelly = kelly * 0.25
+    max_bet = BANKROLL * MAX_BET_PCT
+    bet = min(BANKROLL * fractional_kelly, max_bet)
+    return round(bet, 2)
+
+def load_workbook_or_create():
+    if __import__("os").path.exists(TRADES_FILE):
+        wb = openpyxl.load_workbook(TRADES_FILE)
+    else:
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Trades"
+        ws.append(["Timestamp", "Market", "Direction", "Entry Price", 
+                   "Edge", "Bet Size", "Sentiment", "Reasoning", 
+                   "Status", "Exit Price", "P&L"])
+        
+        ws2 = wb.create_sheet("Performance")
+        ws2.append(["Date", "Total Trades", "Open", "Won", "Lost", 
+                    "Total Wagered", "Total P&L", "Win Rate", "Bankroll"])
+    return wb
+
+def log_trade(ws, market, direction, entry_price, edge, bet_size, sentiment, reasoning):
+    ws.append([
+        datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        market,
+        direction,
+        entry_price,
+        edge,
+        bet_size,
+        sentiment,
+        reasoning,
+        "OPEN",
+        "",
+        ""
+    ])
+
+def print_summary(trades_placed):
+    print("")
+    print("=" * 50)
+    print("SHADOW TRADES PLACED THIS SCAN: " + str(len(trades_placed)))
+    print("=" * 50)
+    total_wagered = sum(t["bet_size"] for t in trades_placed)
+    print("Total wagered (paper): $" + str(round(total_wagered, 2)))
+    print("Remaining bankroll: $" + str(round(BANKROLL - total_wagered, 2)))
+    print("")
+    for t in trades_placed:
+        print(t["direction"] + " on: " + t["market"][:60])
+        print("  Bet: $" + str(t["bet_size"]) + " | Edge: " + str(t["edge"]))
+    print("")
+
+def scan():
+    print("=" * 50)
+    print("Shadow Trader - " + datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    print("Bankroll: $" + str(BANKROLL) + " | Min edge: " + str(MIN_EDGE))
+    print("=" * 50)
+    print("")
+
+    url = "https://gamma-api.polymarket.com/markets?closed=false&limit=50"
+    response = requests.get(url)
+    data = response.json()
+
+    wb = load_workbook_or_create()
+    ws = wb["Trades"]
+
+    trades_placed = []
+
+    for market in data:
+        if market.get("active") == True and market.get("acceptingOrders") == True:
+            question = market["question"]
+            volume_24hr = round(market.get("volume24hr", 0), 2)
+
+            is_relevant = any(k in question.lower() for k in crypto_keywords)
+            has_volume = volume_24hr > 100
+
+            if is_relevant and has_volume:
+                outcomes = json.loads(market["outcomes"])
+                prices = json.loads(market["outcomePrices"])
+
+                try:
+                    yes_index = outcomes.index("Yes")
+                    yes_price = float(prices[yes_index])
+                except:
+                    continue
+
+                print("Analyzing: " + question)
+                headlines = get_headlines(question[:50])
+                analysis_text = ask_claude(question, yes_price, headlines)
+                parsed = parse_response(analysis_text)
+
+                edge = parsed.get("edge", 0)
+                recommendation = parsed.get("recommendation", "SKIP")
+
+                if abs(edge) >= MIN_EDGE and "BET" in recommendation:
+                    direction = "BET YES" if "YES" in recommendation else "BET NO"
+                    entry_price = yes_price if "YES" in direction else 1 - yes_price
+                    bet_size = kelly_bet(abs(edge), entry_price)
+
+                    if bet_size > 0:
+                        log_trade(ws, question, direction, entry_price, 
+                                 edge, bet_size, parsed.get("sentiment", ""),
+                                 parsed.get("reasoning", ""))
+
+                        trades_placed.append({
+                            "market": question,
+                            "direction": direction,
+                            "entry_price": entry_price,
+                            "edge": edge,
+                            "bet_size": bet_size
+                        })
+
+                        print("TRADE LOGGED: " + direction)
+                        print("Bet: $" + str(bet_size) + " | Edge: " + str(edge))
+                    else:
+                        print("Signal found but bet size too small, skipping")
+                else:
+                    print("No edge: " + recommendation)
+
+                print("")
+                time.sleep(1)
+
+    wb.save(TRADES_FILE)
+    print_summary(trades_placed)
+
+print("SHADOW TRADER ACTIVE")
+print("Starting balance: $" + str(BANKROLL))
+print("Max bet per trade: " + str(MAX_BET_PCT*100) + "% of bankroll")
+print("Minimum edge required: " + str(MIN_EDGE*100) + "%")
+print("Press CTRL+C to stop")
+print("")
+
+while True:
+    scan()
+    time.sleep(600)
